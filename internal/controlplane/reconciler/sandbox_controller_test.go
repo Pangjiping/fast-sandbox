@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -23,6 +25,7 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -58,6 +61,7 @@ type controllerFastlet struct {
 	snapshotInspectStatus *fastletapi.SnapshotStatus
 	snapshotDeleteCall    int
 	lastSnapshotInspect   *fastletapi.SnapshotIdentity
+	snapshotCreateTrace   oteltrace.SpanContext
 }
 
 func (f *controllerFastlet) CreateSandbox(_ context.Context, _ string, request *fastletapi.CreateSandboxRequest) (*fastletapi.CreateSandboxResponse, error) {
@@ -122,9 +126,10 @@ func (f *controllerFastlet) ReconcileBindings(_ context.Context, _ string, reque
 	}}, nil
 }
 
-func (f *controllerFastlet) CreateSnapshot(_ context.Context, _ string, request *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+func (f *controllerFastlet) CreateSnapshot(ctx context.Context, _ string, request *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.snapshotCreateTrace = oteltrace.SpanContextFromContext(ctx)
 	if f.snapshotCreateErr != nil {
 		return &fastletapi.CreateSnapshotResponse{}, f.snapshotCreateErr
 	}
@@ -738,7 +743,39 @@ func TestPauseReleasesRuntimeAndRecordsCheckpoint(t *testing.T) {
 	fastlet.mu.Lock()
 	require.GreaterOrEqual(t, fastlet.deleteCall, 1, "the runtime is released after the checkpoint is durable")
 	require.GreaterOrEqual(t, fastlet.snapshotDeleteCall, 1, "the node-local checkpoint task record is cleaned up")
+	require.False(t, fastlet.snapshotCreateTrace.IsSampled(), "a pause set without the Fast-Path carries no persisted trace and is triggered untraced")
 	fastlet.mu.Unlock()
+}
+
+func TestPauseTriggerContinuesPersistedRequestTrace(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	placementStatus := apiv1alpha2.PlacementStatus{FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1}
+	current := seedReadyControllerAssignment(t, reconciler, getControllerSandbox(t, reconciler, sandbox.Name), placementStatus)
+	fastlet.runtimes[string(current.UID)] = "running"
+	// The Fast-Path persisted the PauseSandbox request trace when it set the
+	// intent; the checkpoint is always triggered from this suppressed
+	// reconcile, so without it the worker subtree would never be exported.
+	incoming := httptest.NewRequest("POST", "http://fastpath/fastpath.v2.FastPathService/PauseSandbox", nil)
+	incoming.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	incoming.Header.Set("Tracestate", "vendor=abc")
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	current.Annotations = assignment.PersistTrace(current.Annotations, observability.TraceFromContext(observability.ExtractHTTP(incoming.Context(), incoming.Header)))
+	require.NoError(t, reconciler.Update(context.Background(), current))
+
+	// Trigger (Pausing) -> observe Succeeded and persist the checkpoint ->
+	// release the runtime -> mark Paused.
+	for range 4 {
+		_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+	}
+	require.Equal(t, apiv1alpha2.RuntimePaused, getControllerSandbox(t, reconciler, sandbox.Name).Status.Runtime.State)
+	fastlet.mu.Lock()
+	trigger := fastlet.snapshotCreateTrace
+	fastlet.mu.Unlock()
+	require.True(t, trigger.IsSampled(), "the checkpoint trigger must reach the Fastlet sampled, or its whole worker subtree is dropped")
+	require.Equal(t, "4bf92f3577b34da6a3ce929d0e0e4736", trigger.TraceID().String())
+	require.Equal(t, "00f067aa0ba902b7", trigger.SpanID().String(), "the trigger nests under the PauseSandbox request")
+	require.Equal(t, "vendor=abc", trigger.TraceState().String())
 }
 
 func TestResumeFromCheckpointCarriesRestoreAndClearsIt(t *testing.T) {

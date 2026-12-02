@@ -183,6 +183,13 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 		return nil, err
 	}
 	snapshot := snapshotFromCreateRequest(request, sandbox, specHash)
+	// The Controller reconcile that may trigger this intent first runs under
+	// WithoutTracing; persist the request's trace so it can continue it. Only
+	// a sampled trace is worth persisting: the trigger ignores an unsampled
+	// parent, which would only clutter the object.
+	if requestTrace, ok := observability.SampledTrace(ctx); ok {
+		snapshot.Annotations = assignment.PersistTrace(snapshot.Annotations, requestTrace)
+	}
 	snapshot, err = s.acceptSnapshotIntent(ctx, snapshot)
 	if err != nil {
 		return nil, err

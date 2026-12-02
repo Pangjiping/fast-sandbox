@@ -17,6 +17,7 @@ import (
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/assignment"
 	"fast-sandbox/internal/observability"
 )
 
@@ -121,6 +122,17 @@ func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.San
 			return nil
 		}
 		current.Spec.State = state
+		if state == apiv1alpha2.SandboxStatePaused {
+			// The pause is converged by the Controller's pause reconcile, which
+			// runs under WithoutTracing and always triggers the checkpoint:
+			// persist the request trace so that trigger can continue it. A
+			// replay never reaches here (no-op above), so the first Pause wins.
+			if requestTrace, ok := observability.SampledTrace(ctx); ok {
+				current.Annotations = assignment.PersistTrace(current.Annotations, requestTrace)
+			}
+		} else {
+			assignment.ClearTrace(current.Annotations)
+		}
 		if err := s.K8sClient.Update(ctx, &current); err != nil {
 			return err
 		}

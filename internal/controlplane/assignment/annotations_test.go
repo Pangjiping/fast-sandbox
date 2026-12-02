@@ -6,8 +6,26 @@ import (
 	"github.com/stretchr/testify/require"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
+
+func TestPersistTraceRoundTripsBothFieldsAndClearRemovesThem(t *testing.T) {
+	var annotations map[string]string
+	annotations = PersistTrace(annotations, observability.TraceContext{Parent: "00-abc-def-01", State: "vendor=abc"})
+	require.Equal(t, observability.TraceContext{Parent: "00-abc-def-01", State: "vendor=abc"}, PersistedTrace(annotations), "a nil map is allocated")
+
+	// An absent tracestate leaves no empty entry behind.
+	annotations = PersistTrace(map[string]string{LabelCreatedBy: "fastpath"}, observability.TraceContext{Parent: "00-abc-def-01"})
+	require.NotContains(t, annotations, AnnotationTraceState)
+	require.Equal(t, "fastpath", annotations[LabelCreatedBy], "unrelated annotations survive")
+	require.Equal(t, observability.TraceContext{Parent: "00-abc-def-01"}, PersistedTrace(annotations))
+
+	ClearTrace(annotations)
+	require.Equal(t, map[string]string{LabelCreatedBy: "fastpath"}, annotations)
+	require.Equal(t, observability.TraceContext{}, PersistedTrace(annotations), "an absent trace reads back as zero, which ContinueTrace ignores")
+	ClearTrace(nil)
+}
 
 func TestProjectResolvedResourceAnnotationsUsesCanonicalMapping(t *testing.T) {
 	resources := &fastletapi.ResolvedSandboxResources{

@@ -26,6 +26,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -97,7 +98,13 @@ func (r *SandboxReconciler) reconcilePause(ctx context.Context, orchestrator *or
 // derived checkpoint id, so an unknown outcome replays the same task.
 func (r *SandboxReconciler) triggerPause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	checkpointID := pauseCheckpointID(sandbox)
-	observed, err := orchestrator.CreateCheckpoint(ctx, sandbox, checkpointID)
+	// The pause is always triggered here, under WithoutTracing, so without the
+	// request trace the Fast-Path persisted on the Sandbox when it set the
+	// intent the whole checkpoint worker subtree would never be exported. Only
+	// the Fastlet call continues it; observation and status writes stay
+	// suppressed, and a pause set without the Fast-Path carries no trace.
+	triggerCtx := observability.ContinueTrace(ctx, assignment.PersistedTrace(sandbox.Annotations))
+	observed, err := orchestrator.CreateCheckpoint(triggerCtx, sandbox, checkpointID)
 	if err != nil {
 		return r.handlePauseCallError(ctx, sandbox, checkpointID, err)
 	}
